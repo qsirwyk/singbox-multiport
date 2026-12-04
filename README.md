@@ -162,6 +162,10 @@ tools/              单元测试
 - 代理端口默认只监听 `127.0.0.1`；改为 `0.0.0.0` 或局域网地址时务必配置认证
 - 程序不监听任何管理端口（没有本地 HTTP 服务）
 
+## 🌈 Community
+
+[Linux.Do](https://linux.do) — 本项目非常认可 LinuxDo 社区！
+
 ## 许可证
 
 [GPL-3.0](LICENSE)。第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
