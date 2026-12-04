@@ -1,0 +1,5 @@
+#include "app_icon.h"
+
+IDI_APP ICON "src/app_icon.ico"
+IDI_TRAY_PROXY_OFF ICON "src/tray_proxy_off.ico"
+IDI_TRAY_PROXY_ON ICON "src/tray_proxy_on.ico"

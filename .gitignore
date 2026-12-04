@@ -1,0 +1,11 @@
+# build output
+build/
+dist/
+
+# core binaries
+bin/
+sing-box.exe
+libcronet.dll
+
+# runtime data: contains node credentials, never commit
+data/

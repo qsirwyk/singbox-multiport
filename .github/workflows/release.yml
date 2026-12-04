@@ -1,0 +1,85 @@
+name: release
+
+# Push a tag like v1.0.0 to build the portable single-file exe and publish a GitHub Release.
+# Run it manually (Actions -> release -> Run workflow) to build without publishing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SING_BOX_VERSION: "1.14.4"
+  LLVM_MINGW_VERSION: "20261202"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install llvm-mingw
+        shell: pwsh
+        run: |
+          $name = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-x86_64"
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$name.zip"
+          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\llvm-mingw.zip"
+          Expand-Archive "$env:RUNNER_TEMP\llvm-mingw.zip" -DestinationPath "$env:RUNNER_TEMP"
+          "CLANG=$env:RUNNER_TEMP\$name\bin\clang++.exe" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Unit tests
+        shell: cmd
+        run: .\tools\build-unittest.bat && .\build\unittest.exe
+
+      - name: Download sing-box
+        shell: pwsh
+        run: |
+          $name = "sing-box-$env:SING_BOX_VERSION-windows-amd64"
+          $url = "https://github.com/SagerNet/sing-box/releases/download/v$env:SING_BOX_VERSION/$name.zip"
+          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\sing-box.zip"
+          Expand-Archive "$env:RUNNER_TEMP\sing-box.zip" -DestinationPath "$env:RUNNER_TEMP\sing-box"
+          New-Item -ItemType Directory -Force build | Out-Null
+          foreach ($f in "sing-box.exe", "libcronet.dll") {
+            $src = Get-ChildItem "$env:RUNNER_TEMP\sing-box" -Recurse -Filter $f | Select-Object -First 1
+            if (-not $src) { throw "$f not found in $name.zip" }
+            Copy-Item $src.FullName "build\$f"
+          }
+          & build\sing-box.exe version
+
+      - name: Build portable exe
+        shell: cmd
+        run: .\build_portable.bat
+
+      - name: Package
+        id: pkg
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          $dir = "dist\singbox-multiport-gui"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item build\portable\singbox-multiport-gui.exe, LICENSE, THIRD_PARTY_NOTICES.md $dir
+          $zip = "dist\singbox-multiport-gui-$ver-windows-amd64-portable.zip"
+          Compress-Archive "$dir\*" $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $(Split-Path $zip -Leaf)" | Out-File "$zip.sha256" -Encoding ascii
+          "zip=$zip" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable
+          path: dist/*.zip*
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ steps.pkg.outputs.zip }}
+            ${{ steps.pkg.outputs.zip }}.sha256
+          generate_release_notes: true
+          body: |
+            Portable single-file build for Windows 10/11 x64. Unzip and run `singbox-multiport-gui.exe`.
+            Bundled core: sing-box ${{ env.SING_BOX_VERSION }} (GPL-3.0, source: https://github.com/SagerNet/sing-box/tree/v${{ env.SING_BOX_VERSION }}).
+            On first launch the core is extracted to `data\core\` next to the exe, so the folder must be writable.

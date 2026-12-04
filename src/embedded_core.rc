@@ -1,0 +1,2 @@
+SING_BOX_EXE RCDATA "build/sing-box.exe"
+SING_BOX_CRONET RCDATA "build/libcronet.dll"
