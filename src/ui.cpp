@@ -2367,11 +2367,12 @@ void drawTable(float height, Actions& act) {
         const float opBtnW = miniActionBtnWidth("编辑");
         const float opGap = 4.0f * g_scale;
         ImGui::TableSetupScrollFreeze(0, 1);
+        constexpr int enabledColumn = 0;
         constexpr int portColumn = 1;
         constexpr int nameColumn = 2;
         const int speedColumn = showRemark ? 5 : 4;
         constexpr auto fixed = ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoSort;
-        ImGui::TableSetupColumn("启用", fixed, 48 * cs * g_scale);
+        ImGui::TableSetupColumn("启用", ImGuiTableColumnFlags_WidthFixed, 48 * cs * g_scale);
         ImGui::TableSetupColumn("监听地址", ImGuiTableColumnFlags_WidthFixed, 158 * cs * g_scale);
         ImGui::TableSetupColumn("节点", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("出口", fixed, 196 * cs * g_scale);
@@ -2387,7 +2388,8 @@ void drawTable(float height, Actions& act) {
         for (int c = 0; c < cols; ++c) {
             if (!ImGui::TableSetColumnIndex(c)) continue;
             const char* name = ImGui::TableGetColumnName(c);
-            const bool sortable = c == portColumn || c == nameColumn || c == speedColumn;
+            const bool sortable = c == enabledColumn || c == portColumn || c == nameColumn ||
+                                  c == speedColumn;
             if (c != nameColumn) {
                 const float w = ImGui::CalcTextSize(name).x;
                 ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
@@ -2396,9 +2398,20 @@ void drawTable(float height, Actions& act) {
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f * g_scale);
             ImGui::TableHeader(name);
             if (sortable) {
-                const char* tip = c == portColumn ? "端口" : (c == speedColumn ? "测速结果" : "节点名称");
-                ImGui::SetItemTooltip("点击按%s排序", tip);
+                const char* tip = c == enabledColumn ? "启用状态（同组内按名称）"
+                                  : c == portColumn  ? "端口"
+                                  : c == speedColumn ? "测速结果"
+                                                     : "节点名称";
+                ImGui::SetItemTooltip("点击按%s排序，右键可隐藏备注列", tip);
             }
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) ImGui::OpenPopup("##headermenu");
+        }
+        if (ImGui::BeginPopup("##headermenu")) {
+            if (ImGui::MenuItem("显示备注列", nullptr, s.showRemarkColumn)) {
+                s.showRemarkColumn = !s.showRemarkColumn;
+                g_app.markDirty(false);
+            }
+            ImGui::EndPopup();
         }
         ImGui::PopFont();
         ImGui::PopStyleColor();
@@ -2444,6 +2457,13 @@ void drawTable(float height, Actions& act) {
                     return column.SortDirection == ImGuiSortDirection_Descending
                                ? ka.second > kb.second
                                : ka.second < kb.second;
+                }
+                if (column.ColumnIndex == enabledColumn) {
+                    // 升序＝已启用在前，降序＝未启用在前；同组内始终按名称升序
+                    if (a->enabled != b->enabled)
+                        return column.SortDirection == ImGuiSortDirection_Descending ? !a->enabled
+                                                                                     : a->enabled;
+                    return nameLess(a->name, b->name);
                 }
                 if (column.SortDirection == ImGuiSortDirection_Descending) std::swap(a, b);
                 if (column.ColumnIndex == portColumn) return displayedPort(*a) < displayedPort(*b);
@@ -3697,6 +3717,12 @@ void drawSettings(Actions& act) {
     }
     ImGui::SameLine(0, 8.0f * g_scale);
     ImGui::TextColored(kColDim, "程序启动时自动拉起 sing-box");
+
+    fieldLabel("显示备注列");
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f * g_scale);
+    if (toggleSwitch("##settings_remarkcol", &s.showRemarkColumn)) g_app.markDirty(false);
+    ImGui::SameLine(0, 8.0f * g_scale);
+    ImGui::TextColored(kColDim, "节点列表中的「备注」列（也可右键表头切换）");
 
     static startup::Registration startupRegistration = startup::Registration::None;
     static LSTATUS startupReadError = ERROR_SUCCESS;
