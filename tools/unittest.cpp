@@ -11,6 +11,7 @@
 #include "links.h"
 #include "outbound.h"
 #include "store.h"
+#include "subscription.h"
 #include "util.h"
 
 static int g_fail = 0;
@@ -522,6 +523,83 @@ static void testHotkey() {
     ok(!hotkey::isBareKey("Ctrl+Alt+H") && !hotkey::isBareKey(""), "带修饰键不算裸键");
 }
 
+static void testSubscription() {
+    section("订阅");
+    const std::string plain =
+        "vless://11111111-2222-3333-4444-555555555555@a.com:443?security=tls&type=tcp#A\r\n"
+        "trojan://pw@b.com:443#B\n";
+    std::string text, err;
+    ok(subscription::decodeBody(plain, text, err) && links::parseMany(text).nodes.size() == 2,
+       "明文链接列表", err);
+
+    // 整体 base64，带 BOM 和换行
+    std::string b64 = util::base64Encode(plain);
+    std::string wrapped = "\xEF\xBB\xBF" + b64.substr(0, 20) + "\r\n" + b64.substr(20) + "\n";
+    text.clear();
+    ok(subscription::decodeBody(wrapped, text, err) && links::parseMany(text).nodes.size() == 2,
+       "base64（带 BOM / 换行）", err);
+
+    // url-safe 无填充
+    std::string urlsafe = b64;
+    for (char& c : urlsafe) {
+        if (c == '+') c = '-';
+        else if (c == '/') c = '_';
+    }
+    while (!urlsafe.empty() && urlsafe.back() == '=') urlsafe.pop_back();
+    ok(subscription::decodeBody(urlsafe, text, err) && links::parseMany(text).nodes.size() == 2,
+       "url-safe base64 无填充", err);
+
+    ok(!subscription::decodeBody("proxies:\n  - name: a\n", text, err) &&
+           util::contains(err, "Clash"),
+       "Clash YAML 给出明确提示", err);
+    ok(!subscription::decodeBody("<html><body>login</body></html>", text, err) &&
+           util::contains(err, "网页"),
+       "返回网页时给出提示", err);
+    ok(!subscription::decodeBody("   \n", text, err), "空内容被拒绝");
+
+    Subscription sub;
+    subscription::parseUserInfo("upload=1024; download=2048; total=10737418240; expire=1767225600",
+                                sub);
+    ok(sub.upload == 1024 && sub.download == 2048 && sub.total == 10737418240LL &&
+           sub.expire == 1767225600LL,
+       "解析 subscription-userinfo");
+    ok(subscription::parseProfileTitle("base64:" + util::base64Encode("我的机场")) == "我的机场",
+       "解析 base64 profile-title");
+    ok(subscription::nameFromUrl("https://user@sub.example.com:8443/api?token=1") ==
+           "sub.example.com",
+       "从 URL 推断名称");
+    ok(subscription::formatBytes(1536) == "1.50 KB", "流量格式化", subscription::formatBytes(1536));
+
+    // 持久化：订阅 + 节点归属
+    const std::wstring path = L"build\\test-subs.json";
+    store::Profile p;
+    Subscription s1;
+    s1.id = "s1";
+    s1.name = "机场A";
+    s1.url = "https://a.example/sub";
+    s1.viaProxy = true;
+    s1.updatedAt = 1765180800;
+    s1.total = 10737418240LL;
+    p.subscriptions.push_back(s1);
+    p.nodes.push_back(mkNode("a", "na", 10810, true));
+    p.nodes.push_back(mkNode("b", "nb", 10811, false));
+    p.nodes[1].subId = "s1";
+    p.nodes.push_back(mkNode("c", "nc", 10812, false));
+    p.nodes[2].subId = "ghost";  // 订阅已不存在
+    ok(store::save(path, p), "写入带订阅的配置");
+    store::Profile q;
+    std::string notice;
+    ok(store::load(path, q, notice), "读回带订阅的配置", notice);
+    ok(q.subscriptions.size() == 1 && q.subscriptions[0].name == "机场A" &&
+           q.subscriptions[0].viaProxy && q.subscriptions[0].updatedAt == 1765180800 &&
+           q.subscriptions[0].total == 10737418240LL,
+       "订阅往返一致");
+    ok(q.nodes.size() == 3 && q.nodes[0].subId.empty() && q.nodes[1].subId == "s1",
+       "节点归属往返一致", "nodes=" + std::to_string(q.nodes.size()));
+    ok(q.nodes.size() == 3 && q.nodes[2].subId.empty(), "订阅不存在的节点归回本地");
+    DeleteFileW(path.c_str());
+}
+
 int main() {
     SetConsoleOutputCP(CP_UTF8);
     testJson();
@@ -530,6 +608,7 @@ int main() {
     testOutbound();
     testConfig();
     testStore();
+    testSubscription();
     testHotkey();
     printf("\n%s\n", g_fail ? ("结果: " + std::to_string(g_fail) + " 项失败").c_str()
                             : "结果: 全部通过");

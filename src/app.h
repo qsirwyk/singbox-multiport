@@ -54,10 +54,21 @@ public:
     std::atomic<bool> downloadSpeedCancel{false};
     std::atomic<bool> coreConfigFailed{false};
     std::atomic<bool> quitRequested{false};
+    std::atomic<bool> subUpdating{false};  // 订阅更新进行中
 
     /* ---- 动作（内部自己开线程，不会卡界面） ---- */
     void importLinks(const std::string& text);
     void importFromClipboard(void* hwnd);
+    /* 订阅 */
+    /** 新建订阅并立即拉取一次；返回新订阅 id */
+    std::string addSubscription(const std::string& name, const std::string& url, bool viaProxy);
+    void editSubscription(const std::string& id, const std::string& name, const std::string& url,
+                          bool viaProxy);
+    /** 删除订阅及其下所有节点 */
+    void deleteSubscription(const std::string& id);
+    /** 拉取并合并订阅。ids 为空＝全部 */
+    void updateSubscriptions(const std::vector<std::string>& ids);
+
     void startCore();
     void stopCore();
     void restartCore();
@@ -117,6 +128,7 @@ private:
     std::thread probeWorker;
     std::thread speedWorker;
     std::thread downloadSpeedWorker;
+    std::thread subWorker;
     std::atomic<long long> coreChangedAt{0};
     std::atomic<long long> dirtyAt{0};
     std::atomic<bool> dirty{false};

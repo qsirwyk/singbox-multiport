@@ -16,6 +16,7 @@ struct Node {
     std::string srcKey;  // 指纹，重复导入时据此就地更新
     std::string name;    // 分享链接里的名字
     std::string remark;  // 用户自己的备注
+    std::string subId;   // 所属订阅 id，空＝本地（手动导入）
 
     // 连接参数
     std::string type;  // vmess / vless / trojan / shadowsocks / hysteria2 / socks / http
@@ -55,6 +56,21 @@ struct Node {
 };
 
 inline constexpr int kDefaultProxyPort = 10808;
+
+/** 订阅：一个 URL，内容是一批分享链接（明文或整体 base64） */
+struct Subscription {
+    std::string id;
+    std::string name;
+    std::string url;
+    bool viaProxy = false;    // 经默认代理 10808 拉取（内核在运行时才生效）
+    long long updatedAt = 0;  // 上次成功更新（unix 秒）
+    // subscription-userinfo 响应头（字节 / unix 秒，0＝未知）
+    long long upload = 0, download = 0, total = 0, expire = 0;
+
+    // 运行期状态，不持久化
+    bool updating = false;
+    std::string lastError;
+};
 
 struct Settings {
     int basePort = 10810;

@@ -98,6 +98,19 @@ public:
         }
         return def;
     }
+    double number(const std::string& key, double def = 0) const {
+        const Value* v = find(key);
+        if (!v) return def;
+        if (v->isNum()) return v->num_;
+        if (v->isStr()) {
+            try {
+                return std::stod(v->asStr());
+            } catch (...) {
+                return def;
+            }
+        }
+        return def;
+    }
     bool boolean(const std::string& key, bool def = false) const {
         const Value* v = find(key);
         if (!v) return def;

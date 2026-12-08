@@ -21,6 +21,7 @@
 #include "outbound.h"
 #include "qrcodegen.hpp"
 #include "startup.h"
+#include "subscription.h"
 #include "theme.h"
 #include "util.h"
 
@@ -109,6 +110,26 @@ ViewState g_view;
 bool g_requestDelete = false;
 std::vector<std::string> g_deleteIds;
 std::vector<std::string> g_deleteNames;
+
+// 分组筛选："*"＝全部，""＝本地，其他＝订阅 id
+std::string g_group = "*";
+std::string g_subMenuId;  // 右键菜单针对的订阅
+
+struct SubEditState {
+    bool requestOpen = false;
+    std::string id;  // 空＝新建
+    std::string name, url;
+    bool viaProxy = false;
+    std::string error;
+};
+SubEditState g_subEdit;
+
+struct SubDeleteState {
+    bool requestOpen = false;
+    std::string id, name;
+    int nodeCount = 0;
+};
+SubDeleteState g_subDelete;
 
 /* ---------------- 主题色板（由 theme.cpp 驱动，支持运行时一键切换） ---------------- */
 
@@ -299,7 +320,7 @@ void drawInputFocusRing() {
 /** std::string 版 InputText：每帧把当前值填进缓冲区，改动后写回 */
 bool inputString(const char* id, std::string& value, float width, const char* hint = nullptr,
                  ImGuiInputTextFlags flags = 0) {
-    char buf[512];
+    char buf[2048];
     strncpy(buf, value.c_str(), sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
     ImGui::SetNextItemWidth(width);
@@ -1074,6 +1095,13 @@ struct Actions {
     std::vector<std::string> enableIds, disableIds, copyIds, deleteIds;
     std::string copyProbeId;
     std::string copyJsonText;
+    std::string copyText;  // 任意文本（订阅地址等）
+    // 订阅
+    bool updateAllSubs = false;
+    std::vector<std::string> updateSubIds;
+    std::string deleteSubId;
+    bool subSave = false, subSaveViaProxy = false, subSaveUpdate = false;
+    std::string subSaveId, subSaveName, subSaveUrl;
     std::vector<std::pair<std::string, int>> logs;
 };
 
@@ -1379,6 +1407,375 @@ void drawToolbar(Actions& act, int nodeCount, int activeCount) {
         g_showSettings = true;
 }
 
+/* ---------------- 分组栏：全部 / 本地 / 订阅… ---------------- */
+
+/** 一个分组标签。返回是否被左键点击 */
+bool groupChip(const char* id, const std::string& text, int count, bool selected, bool error,
+               bool updating, float& outW, bool measureOnly = false) {
+    pushUi(13.0f);
+    char countBuf[24];
+    snprintf(countBuf, sizeof(countBuf), "%d", count);
+    const std::string label = updating ? text + " …" : text;
+    const ImVec2 ts = ImGui::CalcTextSize(label.c_str());
+    pushMono(12.0f);
+    const ImVec2 cs = ImGui::CalcTextSize(countBuf);
+    ImGui::PopFont();
+    const float padX = 11.0f * g_scale;
+    const float gap = 6.0f * g_scale;
+    const float dotW = error ? 10.0f * g_scale : 0.0f;
+    const float h = std::max(26.0f * g_scale, ts.y + 10.0f * g_scale);
+    const float w = padX * 2 + dotW + ts.x + gap + cs.x;
+    outW = w;
+    if (measureOnly) {
+        ImGui::PopFont();
+        return false;
+    }
+
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool hov = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float rnd = h * 0.5f;
+    ImU32 fill, border, fg;
+    if (selected) {
+        fill = withAlpha(kColAccent, g_theme->isLight ? 0.14f : 0.20f);
+        border = withAlpha(kColAccent, 0.60f);
+        fg = u32(kColAccent);
+    } else {
+        fill = hov ? u32(g_theme->miniBtnHover) : u32(g_theme->chipBg);
+        border = hov ? withAlpha(kColAccent, 0.45f) : u32(g_theme->chipBorder);
+        fg = hov ? u32(kColText) : u32(kColSubText);
+    }
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), fill, rnd);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h), border, rnd, 0, 1.0f);
+    float x = p.x + padX;
+    if (error) {
+        dl->AddCircleFilled(ImVec2(x + 3.0f * g_scale, p.y + h * 0.5f), 3.2f * g_scale, u32(kColErr),
+                            12);
+        x += dotW;
+    }
+    dl->AddText(ImVec2(x, p.y + (h - ts.y) * 0.5f), fg, label.c_str());
+    x += ts.x + gap;
+    pushMono(12.0f);
+    dl->AddText(ImVec2(x, p.y + (h - cs.y) * 0.5f),
+                selected ? withAlpha(kColAccent, 0.85f) : u32(kColDim), countBuf);
+    ImGui::PopFont();
+    ImGui::PopFont();
+    return clicked;
+}
+
+std::string subLabel(const Subscription& s) {
+    return s.name.empty() ? subscription::nameFromUrl(s.url) : s.name;
+}
+
+void requestSubEdit(const Subscription* s) {
+    g_subEdit = SubEditState();
+    g_subEdit.requestOpen = true;
+    if (s) {
+        g_subEdit.id = s->id;
+        g_subEdit.name = s->name;
+        g_subEdit.url = s->url;
+        g_subEdit.viaProxy = s->viaProxy;
+    }
+}
+
+void requestSubDelete(const Subscription& s, int nodeCount) {
+    g_subDelete.requestOpen = true;
+    g_subDelete.id = s.id;
+    g_subDelete.name = subLabel(s);
+    g_subDelete.nodeCount = nodeCount;
+}
+
+void drawSubTooltip(const Subscription& s) {
+    ImGui::BeginTooltip();
+    pushBold(13.5f);
+    ImGui::TextColored(kColText, "%s", subLabel(s).c_str());
+    ImGui::PopFont();
+    pushMono(12.0f);
+    ImGui::TextColored(kColDim, "%s", fitText(s.url, 420.0f * g_scale).c_str());
+    ImGui::PopFont();
+    if (s.updating) ImGui::TextColored(kColAccent, "正在更新…");
+    if (s.updatedAt)
+        ImGui::TextColored(kColSubText, "上次更新：%s", subscription::formatTime(s.updatedAt).c_str());
+    else
+        ImGui::TextColored(kColSubText, "还没有成功更新过");
+    if (s.total > 0) {
+        const long long used = s.upload + s.download;
+        ImGui::TextColored(kColSubText, "流量：已用 %s / 共 %s",
+                           subscription::formatBytes(used).c_str(),
+                           subscription::formatBytes(s.total).c_str());
+    }
+    if (s.expire > 0)
+        ImGui::TextColored(kColSubText, "到期：%s", subscription::formatTime(s.expire).c_str());
+    if (s.viaProxy) ImGui::TextColored(kColDim, "经默认代理 10808 更新");
+    if (!s.lastError.empty()) ImGui::TextColored(kColErr, "上次更新失败：%s", s.lastError.c_str());
+    ImGui::TextColored(kColDim, "右键：更新 / 编辑 / 删除");
+    ImGui::EndTooltip();
+}
+
+void drawGroupBar(Actions& act) {
+    std::lock_guard<std::mutex> lk(g_app.mu);
+    const auto& subs = g_app.profile.subscriptions;
+    const auto& nodes = g_app.profile.nodes;
+
+    // 当前分组被删了就回到「全部」
+    if (g_group != "*" && !g_group.empty() &&
+        std::none_of(subs.begin(), subs.end(), [](const Subscription& s) { return s.id == g_group; }))
+        g_group = "*";
+
+    std::map<std::string, int> counts;
+    int localCount = 0;
+    for (const Node& n : nodes) {
+        if (n.subId.empty()) ++localCount;
+        else ++counts[n.subId];
+    }
+    const bool anyUpdating = g_app.subUpdating.load();
+
+    const float gap = 6.0f * g_scale;
+    const char* addLabel = "＋ 添加订阅";
+    const char* updLabel = anyUpdating ? "更新中…" : "更新全部订阅";
+    const float addW = miniActionBtnWidth(addLabel);
+    const float updW = std::max(miniActionBtnWidth("更新全部订阅"), miniActionBtnWidth("更新中…"));
+    const float rightW = addW + (subs.empty() ? 0.0f : updW + gap);
+    const float startX = ImGui::GetCursorPosX();
+    const float rowStartY = ImGui::GetCursorPosY();
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const float chipsMaxX = startX + availW - rightW - 12.0f * g_scale;
+
+    bool first = true;
+    float lineX = startX;
+    const auto place = [&](float w) {
+        if (first) {
+            first = false;
+            lineX = startX + w;
+            return;
+        }
+        if (lineX + gap + w > chipsMaxX) {
+            lineX = startX + w;  // 换行
+        } else {
+            ImGui::SameLine(0, gap);
+            lineX += gap + w;
+        }
+    };
+    const auto select = [&](const std::string& g) {
+        if (g_group != g) {
+            g_group = g;
+            g_sel.Clear();
+        }
+    };
+
+    float w = 0;
+    groupChip("##g_all", "全部", (int)nodes.size(), false, false, false, w, true);
+    place(w);
+    if (groupChip("##g_all", "全部", (int)nodes.size(), g_group == "*", false, false, w)) select("*");
+    groupChip("##g_local", "本地", localCount, false, false, false, w, true);
+    place(w);
+    if (groupChip("##g_local", "本地", localCount, g_group.empty(), false, false, w)) select("");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+        ImGui::SetTooltip("手动导入（Ctrl+V 粘贴）的节点");
+
+    for (const Subscription& s : subs) {
+        const std::string label = fitText(subLabel(s), 180.0f * g_scale);
+        const int c = counts.count(s.id) ? counts[s.id] : 0;
+        const bool err = !s.lastError.empty();
+        const std::string cid = "##g_" + s.id;
+        groupChip(cid.c_str(), label, c, false, err, s.updating, w, true);
+        place(w);
+        if (groupChip(cid.c_str(), label, c, g_group == s.id, err, s.updating, w)) select(s.id);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) drawSubTooltip(s);
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+            g_subMenuId = s.id;
+            ImGui::OpenPopup("##submenu");
+        }
+    }
+    const float endY = ImGui::GetCursorPosY();
+
+    // 右侧按钮放在第一行
+    const float chipH = std::max(26.0f * g_scale, ImGui::GetTextLineHeight() + 10.0f * g_scale);
+    ImGui::SetCursorPos(ImVec2(startX + availW - rightW,
+                               rowStartY + (chipH - miniActionBtnHeight()) * 0.5f));
+    if (!subs.empty()) {
+        if (miniActionBtn(updLabel, updW, MINI_NEUTRAL, anyUpdating)) act.updateAllSubs = true;
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("重新拉取所有订阅：新增节点、更新参数、移除已下架的节点");
+        ImGui::SameLine(0, gap);
+    }
+    if (miniActionBtn(addLabel, addW, MINI_ACCENT)) requestSubEdit(nullptr);
+    ImGui::SetCursorPos(ImVec2(startX, std::max(endY, rowStartY + chipH + ImGui::GetStyle().ItemSpacing.y)));
+
+    // 订阅右键菜单
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * g_scale, 8.0f * g_scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * g_scale, 6.0f * g_scale));
+    if (ImGui::BeginPopup("##submenu")) {
+        const Subscription* sub = nullptr;
+        for (const Subscription& s : subs)
+            if (s.id == g_subMenuId) sub = &s;
+        if (!sub) {
+            ImGui::CloseCurrentPopup();
+        } else {
+            pushBold(13.0f);
+            ImGui::TextColored(kColSubText, "%s", fitText(subLabel(*sub), 260.0f * g_scale).c_str());
+            ImGui::PopFont();
+            ImGui::Separator();
+            if (ImGui::MenuItem("更新此订阅", nullptr, false, !anyUpdating))
+                act.updateSubIds = {sub->id};
+            if (ImGui::MenuItem("编辑订阅…")) requestSubEdit(sub);
+            if (ImGui::MenuItem("复制订阅地址")) act.copyText = sub->url;
+            ImGui::Separator();
+            ImGui::PushStyleColor(ImGuiCol_Text, kColErr);
+            ImGui::PushStyleColor(ImGuiCol_HeaderHovered, v4(g_theme->miniBtnDangerHoverBg));
+            if (ImGui::MenuItem("删除订阅…", nullptr, false, !sub->updating))
+                requestSubDelete(*sub, counts.count(sub->id) ? counts[sub->id] : 0);
+            ImGui::PopStyleColor(2);
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+}
+
+/* ---------------- 订阅编辑 / 删除弹窗 ---------------- */
+
+void drawSubEditDialog(Actions& act) {
+    const char* title = "订阅##subedit";
+    if (g_subEdit.requestOpen) {
+        ImGui::OpenPopup(title);
+        g_subEdit.requestOpen = false;
+        g_subEdit.error.clear();
+    }
+    const ImGuiIO& io = ImGui::GetIO();
+    const float cs = fscale();
+    const float maxModalW = std::max(460.0f * g_scale, io.DisplaySize.x - 40.0f * g_scale);
+    const float modalW = std::min(580.0f * cs * g_scale, maxModalW);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(modalW, 0), ImVec2(maxModalW, FLT_MAX));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * g_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * g_scale, 16.0f * g_scale));
+    if (!ImGui::BeginPopupModal(title, nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                                    ImGuiWindowFlags_NoTitleBar)) {
+        ImGui::PopStyleVar(3);
+        return;
+    }
+    const bool isNew = g_subEdit.id.empty();
+    pushBold(15.5f);
+    ImGui::TextColored(kColText, "%s", isNew ? "添加订阅" : "编辑订阅");
+    ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, 6.0f * g_scale));
+
+    const float labelW = 84.0f * cs * g_scale;
+    const float fieldW = std::max(300.0f * g_scale, modalW - labelW - 54.0f * g_scale);
+    auto label = [&](const char* text) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(kColSubText, "%s", text);
+        ImGui::SameLine(labelW + 18.0f * g_scale);
+    };
+
+    label("订阅地址");
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    inputString("##suburl", g_subEdit.url, fieldW, "https://…");
+    label("名称");
+    inputString("##subname", g_subEdit.name, fieldW, "留空则自动命名");
+    label("经代理更新");
+    {
+        const float fh = ImGui::GetFrameHeight();
+        const ImVec2 rp = ImGui::GetCursorScreenPos();
+        ImGui::SetCursorScreenPos(ImVec2(rp.x, rp.y + (fh - 18.0f * g_scale) * 0.5f));
+        toggleSwitch("##subproxy", &g_subEdit.viaProxy);
+        ImGui::SameLine(0, 8.0f * g_scale);
+        ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rp.y));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(kColDim, "内核运行时通过默认代理 10808 拉取（订阅地址被墙时打开）");
+    }
+    ImGui::Dummy(ImVec2(0, 2.0f * g_scale));
+    ImGui::TextColored(kColDim, "支持明文或 base64 的分享链接列表（v2rayN / 通用格式），暂不支持 Clash YAML");
+    if (!g_subEdit.error.empty()) ImGui::TextColored(kColErr, "%s", g_subEdit.error.c_str());
+
+    ImGui::Dummy(ImVec2(0, 8.0f * g_scale));
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0, 4.0f * g_scale));
+    const char* okLabel = isNew ? "添加并更新" : "保存并更新";
+    const float bw = std::max(92.0f * g_scale, ImGui::CalcTextSize(okLabel).x + 28.0f * g_scale);
+    const float bh = std::max(30.0f * g_scale, ImGui::GetTextLineHeight() + 12.0f * g_scale);
+    const float sp = ImGui::GetStyle().ItemSpacing.x;
+    const float totalW = isNew ? bw * 2 + sp : bw * 3 + sp * 2;
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 18.0f * g_scale - totalW);
+    if (modalButton("##subcancel", "取消", bw, bh, TONE_NEUTRAL) ||
+        ImGui::IsKeyPressed(ImGuiKey_Escape))
+        ImGui::CloseCurrentPopup();
+    bool save = false, update = false;
+    if (!isNew) {
+        ImGui::SameLine();
+        save = modalButton("##subsave", "仅保存", bw, bh, TONE_NEUTRAL);
+    }
+    ImGui::SameLine();
+    if (modalButton("##subok", okLabel, bw, bh, TONE_PRIMARY_OK) ||
+        ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))
+        save = update = true;
+    if (save) {
+        const std::string url = util::trim(g_subEdit.url);
+        const std::string low = util::lower(url);
+        if (!util::startsWith(low, "http://") && !util::startsWith(low, "https://")) {
+            g_subEdit.error = "订阅地址需要以 http:// 或 https:// 开头";
+        } else if (update && g_app.subUpdating) {
+            g_subEdit.error = "已有订阅正在更新，请稍候再试";
+        } else {
+            act.subSave = true;
+            act.subSaveId = g_subEdit.id;
+            act.subSaveName = g_subEdit.name;
+            act.subSaveUrl = url;
+            act.subSaveViaProxy = g_subEdit.viaProxy;
+            act.subSaveUpdate = update;
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::EndPopup();
+    ImGui::PopStyleVar(3);
+}
+
+void drawSubDeleteConfirm(Actions& act) {
+    const char* title = "删除订阅";
+    if (g_subDelete.requestOpen) {
+        ImGui::OpenPopup(title);
+        g_subDelete.requestOpen = false;
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(440 * fscale() * g_scale, 0), ImGuiCond_Appearing);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * g_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * g_scale, 16.0f * g_scale));
+    if (!ImGui::BeginPopupModal(title, nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
+        ImGui::PopStyleVar(3);
+        return;
+    }
+    pushBold(15.5f);
+    ImGui::TextColored(kColText, "确定删除订阅「%s」？", g_subDelete.name.c_str());
+    ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, 4.0f * g_scale));
+    ImGui::TextColored(kColSubText, "该订阅下的 %d 个节点会一并删除（含本地端口和备注设置）。",
+                       g_subDelete.nodeCount);
+    ImGui::Dummy(ImVec2(0, 8.0f * g_scale));
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0, 4.0f * g_scale));
+    const float bw = std::max(92.0f * g_scale, ImGui::CalcTextSize("确认删除").x + 28.0f * g_scale);
+    const float bh = std::max(30.0f * g_scale, ImGui::GetTextLineHeight() + 12.0f * g_scale);
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - 18.0f * g_scale - bw * 2 -
+                         ImGui::GetStyle().ItemSpacing.x);
+    if (modalButton("##subdelcancel", "取消", bw, bh, TONE_NEUTRAL) ||
+        ImGui::IsKeyPressed(ImGuiKey_Escape))
+        ImGui::CloseCurrentPopup();
+    ImGui::SameLine();
+    if (modalButton("##subdelok", "确认删除", bw, bh, TONE_PRIMARY_DANGER)) {
+        act.deleteSubId = g_subDelete.id;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+    ImGui::PopStyleVar(3);
+}
+
 /* ---------------- 节点表格 ---------------- */
 
 /** 列表为空时的引导卡片 */
@@ -1398,7 +1795,7 @@ void drawEmptyState(float height) {
         ImGui::TextColored(col, "%s", text);
         if (bold) ImGui::PopFont();
     };
-    centered("暂无节点 · 复制分享链接后按 Ctrl + V 即可导入", kColText, true);
+    centered("暂无节点 · 复制分享链接后按 Ctrl + V 导入，或点右上「＋ 添加订阅」", kColText, true);
     ImGui::Dummy(ImVec2(0, 4.0f * g_scale));
     centered("支持 vmess://  vless://  trojan://  hysteria2://  hy2://  ss://，支持多行批量导入",
              kColSubText);
@@ -1902,6 +2299,7 @@ void drawTable(float height, Actions& act) {
     };
     std::vector<Node*> visible;
     for (Node& n : nodes) {
+        if (g_group != "*" && n.subId != g_group) continue;  // 分组筛选
         if (!kw.empty()) {
             std::string hay = util::lower(n.name + " " + n.remark + " " + n.server + " " +
                                           n.type + " " + n.network + " " +
@@ -3678,15 +4076,17 @@ void draw(void* hwndRaw) {
                       ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
                           ImGuiWindowFlags_NoScrollWithMouse);
 
-    int nodeCount, activeCount;
+    int nodeCount, activeCount, subCount;
     {
         std::lock_guard<std::mutex> lk(g_app.mu);
         nodeCount = (int)g_app.profile.nodes.size();
+        subCount = (int)g_app.profile.subscriptions.size();
         activeCount =
             (int)config::activeEntries(g_app.profile.nodes, g_app.profile.settings).size();
     }
 
     drawToolbar(act, nodeCount, activeCount);
+    drawGroupBar(act);
 
     // 表格高度 = 剩下的空间 - 单行快捷键提示 - 日志卡片
     const float hintH = std::max(30.0f * g_scale, ImGui::GetTextLineHeight() + 12.0f * g_scale);
@@ -3698,7 +4098,7 @@ void draw(void* hwndRaw) {
     const float maxLogH = std::max(minLogH, areaH - minTableH);
     const float logH = std::clamp(g_logHeight * g_scale, minLogH, maxLogH);
     const float tableH = std::max(minTableH, areaH - logH);
-    if (nodeCount == 0) {
+    if (nodeCount == 0 && subCount == 0) {
         drawEmptyState(tableH);
         g_selCount = 0;
     } else {
@@ -3712,6 +4112,8 @@ void draw(void* hwndRaw) {
     drawEditDialog(act);
     drawViewDialog(act);
     drawDeleteConfirm(act);
+    drawSubEditDialog(act);
+    drawSubDeleteConfirm(act);
     ImGui::EndChild();
 
     // 无边框窗口画一圈细边（最大化时不画）
@@ -3763,6 +4165,22 @@ void draw(void* hwndRaw) {
     if (!act.copyJsonText.empty())
         g_app.copyTextToClipboard(act.copyJsonText, "已复制节点配置 JSON 到剪贴板", hwnd);
     if (!act.deleteIds.empty()) g_app.deleteNodes(act.deleteIds);
+    if (!act.copyText.empty()) g_app.copyTextToClipboard(act.copyText, "已复制到剪贴板", hwnd);
+    if (act.subSave) {
+        if (act.subSaveId.empty()) {
+            const std::string id =
+                g_app.addSubscription(act.subSaveName, act.subSaveUrl, act.subSaveViaProxy);
+            g_group = id;  // 新订阅直接切过去
+            g_sel.Clear();
+        } else {
+            g_app.editSubscription(act.subSaveId, act.subSaveName, act.subSaveUrl,
+                                   act.subSaveViaProxy);
+            if (act.subSaveUpdate) g_app.updateSubscriptions({act.subSaveId});
+        }
+    }
+    if (act.updateAllSubs) g_app.updateSubscriptions({});
+    if (!act.updateSubIds.empty()) g_app.updateSubscriptions(act.updateSubIds);
+    if (!act.deleteSubId.empty()) g_app.deleteSubscription(act.deleteSubId);
 
     // Ctrl+V 粘贴导入（焦点不在输入框时才接）
     if (!io.WantTextInput && ImGui::IsKeyDown(ImGuiMod_Ctrl) &&

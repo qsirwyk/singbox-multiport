@@ -598,4 +598,132 @@ DownloadSpeedResult downloadSpeedOne(
     return r;
 }
 
+namespace {
+
+std::string queryCustomHeader(HINTERNET request, const wchar_t* name) {
+    DWORD size = 0;
+    WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, WINHTTP_NO_OUTPUT_BUFFER, &size,
+                        WINHTTP_NO_HEADER_INDEX);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0) return "";
+    std::wstring buf(size / sizeof(wchar_t) + 1, L'\0');
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM, name, &buf[0], &size,
+                             WINHTTP_NO_HEADER_INDEX))
+        return "";
+    buf.resize(size / sizeof(wchar_t));
+    return util::toUtf8(buf);
+}
+
+}  // namespace
+
+FetchResult fetchUrl(const std::string& url, const std::string& proxyHost, int proxyPort,
+                     const Auth& auth, int timeoutMs) {
+    FetchResult r;
+    const std::wstring wurl = util::toWide(util::trim(url));
+    URL_COMPONENTS uc = {};
+    uc.dwStructSize = sizeof(uc);
+    uc.dwHostNameLength = (DWORD)-1;
+    uc.dwUrlPathLength = (DWORD)-1;
+    uc.dwExtraInfoLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc) || uc.dwHostNameLength == 0 ||
+        (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS)) {
+        r.error = "订阅地址无效（需要 http:// 或 https:// 开头）";
+        return r;
+    }
+    const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+    std::wstring path = uc.dwUrlPathLength ? std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) : L"/";
+    if (uc.dwExtraInfoLength) path += std::wstring(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+
+    using HttpHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+    // v2rayN 的 UA：多数机场据此返回 base64 分享链接格式
+    const wchar_t* ua = L"v2rayN/7.0";
+    HINTERNET rawSession;
+    if (proxyPort > 0) {
+        const std::string ph = localProxyHost(proxyHost);
+        const bool v6 = ph.find(':') != std::string::npos;
+        const std::wstring wproxy =
+            util::toWide((v6 ? "[" + ph + "]" : ph) + ":" + std::to_string(proxyPort));
+        rawSession = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_NAMED_PROXY, wproxy.c_str(),
+                                 WINHTTP_NO_PROXY_BYPASS, 0);
+    } else {
+        rawSession = WinHttpOpen(ua, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
+                                 WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    const HttpHandle session(rawSession, WinHttpCloseHandle);
+    if (!session) {
+        r.error = "初始化 WinHTTP 失败";
+        return r;
+    }
+    WinHttpSetTimeouts(session.get(), timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+    // 允许 TLS 1.2 / 1.3
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+    protocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#endif
+    WinHttpSetOption(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+
+    const HttpHandle connection(WinHttpConnect(session.get(), host.c_str(), uc.nPort, 0),
+                                WinHttpCloseHandle);
+    if (!connection) {
+        r.error = "连接失败";
+        return r;
+    }
+    const DWORD reqFlags =
+        (uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) | WINHTTP_FLAG_REFRESH;
+    const HttpHandle request(WinHttpOpenRequest(connection.get(), L"GET", path.c_str(), nullptr,
+                                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                reqFlags),
+                             WinHttpCloseHandle);
+    if (!request) {
+        r.error = "创建请求失败";
+        return r;
+    }
+    if (proxyPort > 0 && !auth.empty()) {
+        const std::wstring wuser = util::toWide(auth.username);
+        const std::wstring wpass = util::toWide(auth.password);
+        WinHttpSetCredentials(request.get(), WINHTTP_AUTH_TARGET_PROXY, WINHTTP_AUTH_SCHEME_BASIC,
+                              wuser.c_str(), wpass.c_str(), nullptr);
+    }
+    if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_WINHTTP_TIMEOUT) r.error = "请求超时";
+        else if (err == ERROR_WINHTTP_NAME_NOT_RESOLVED) r.error = "域名解析失败";
+        else if (err == ERROR_WINHTTP_CANNOT_CONNECT) r.error = proxyPort > 0 ? "连不上本地代理" : "连不上订阅服务器";
+        else if (err == ERROR_WINHTTP_SECURE_FAILURE) r.error = "TLS 握手失败";
+        else r.error = "请求失败（WinHTTP 错误 " + std::to_string((unsigned long)err) + "）";
+        return r;
+    }
+
+    DWORD status = 0;
+    DWORD statusSize = sizeof(status);
+    WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    r.status = (int)status;
+    r.userInfo = queryCustomHeader(request.get(), L"subscription-userinfo");
+    r.profileTitle = queryCustomHeader(request.get(), L"profile-title");
+
+    constexpr size_t maxBytes = 16 * 1024 * 1024;
+    char buffer[16384];
+    DWORD count = 0;
+    do {
+        if (!WinHttpReadData(request.get(), buffer, sizeof(buffer), &count)) {
+            r.error = "读取响应失败";
+            return r;
+        }
+        if (r.body.size() + count > maxBytes) {
+            r.error = "响应过大（超过 16 MB）";
+            return r;
+        }
+        r.body.append(buffer, count);
+    } while (count != 0);
+
+    if (r.status != 200) {
+        r.error = "HTTP " + std::to_string(r.status);
+        return r;
+    }
+    r.ok = true;
+    return r;
+}
+
 }  // namespace probe

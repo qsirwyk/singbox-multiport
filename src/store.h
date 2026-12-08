@@ -10,6 +10,7 @@ namespace store {
 struct Profile {
     Settings settings;
     std::vector<Node> nodes;
+    std::vector<Subscription> subscriptions;
 };
 
 /** 读配置；文件不存在返回 false（调用方用默认值即可）。notice 带回提示信息 */

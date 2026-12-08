@@ -1,6 +1,7 @@
 #include "links.h"
 
 #include <cstdlib>
+#include <cstring>
 
 #include "json.h"
 #include "util.h"

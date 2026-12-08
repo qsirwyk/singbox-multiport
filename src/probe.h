@@ -34,4 +34,17 @@ DownloadSpeedResult downloadSpeedOne(
     const std::atomic<bool>* stopFlag = nullptr,
     const std::function<void(double currentMBps, double peakMBps, size_t bytes)>& onProgress = {});
 
+/** 拉取订阅等普通 HTTP(S) 资源。proxyPort=0 表示直连（不走任何代理）。
+ *  headers 里带回 subscription-userinfo / profile-title 等响应头（键为小写） */
+struct FetchResult {
+    bool ok = false;
+    int status = 0;
+    std::string body;
+    std::string userInfo;
+    std::string profileTitle;
+    std::string error;
+};
+FetchResult fetchUrl(const std::string& url, const std::string& proxyHost, int proxyPort,
+                     const Auth& auth, int timeoutMs);
+
 }  // namespace probe

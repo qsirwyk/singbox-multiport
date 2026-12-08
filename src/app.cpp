@@ -4,12 +4,14 @@
 
 #include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <set>
 #include <thread>
 
 #include "links.h"
 #include "outbound.h"
 #include "probe.h"
+#include "subscription.h"
 #include "util.h"
 
 App g_app;
@@ -118,6 +120,7 @@ void App::shutdown() {
     if (probeWorker.joinable()) probeWorker.join();
     if (speedWorker.joinable()) speedWorker.join();
     if (downloadSpeedWorker.joinable()) downloadSpeedWorker.join();
+    if (subWorker.joinable()) subWorker.join();
     probe::shutdown();
 }
 
@@ -198,7 +201,7 @@ void App::importLinks(const std::string& text) {
         {
             std::lock_guard<std::mutex> lk(mu);
             for (const Node& n : profile.nodes) {
-                existing.insert(n.srcKey);
+                if (n.subId.empty()) existing.insert(n.srcKey);  // 只和本地节点去重
                 taken.push_back(n.localPort);
             }
             cursor = profile.settings.basePort;
@@ -240,7 +243,7 @@ void App::importLinks(const std::string& text) {
             // 重复导入：只更新连接参数，保留本地端口/启用状态/备注
             for (auto& up : updates) {
                 for (Node& old : profile.nodes) {
-                    if (old.srcKey != up.first) continue;
+                    if (!old.subId.empty() || old.srcKey != up.first) continue;
                     Node merged = up.second;
                     merged.id = old.id;
                     merged.srcKey = old.srcKey;
@@ -299,6 +302,291 @@ void App::importFromClipboard(void* hwndRaw) {
         return;
     }
     importLinks(text);
+}
+
+/* ---------------- 订阅 ---------------- */
+
+std::string App::addSubscription(const std::string& name, const std::string& url, bool viaProxy) {
+    Subscription sub;
+    sub.id = util::randomId("s");
+    sub.url = util::trim(url);
+    sub.name = util::trim(name);
+    sub.viaProxy = viaProxy;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        profile.subscriptions.push_back(sub);
+    }
+    markDirty(false);
+    log("已添加订阅「" + (sub.name.empty() ? subscription::nameFromUrl(sub.url) : sub.name) + "」",
+        LOG_OK);
+    updateSubscriptions({sub.id});
+    return sub.id;
+}
+
+void App::editSubscription(const std::string& id, const std::string& name, const std::string& url,
+                           bool viaProxy) {
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        for (Subscription& sub : profile.subscriptions) {
+            if (sub.id != id) continue;
+            sub.name = util::trim(name);
+            sub.url = util::trim(url);
+            sub.viaProxy = viaProxy;
+        }
+    }
+    markDirty(false);
+}
+
+void App::deleteSubscription(const std::string& id) {
+    std::string name;
+    int removed = 0;
+    bool affectsCore = false;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto& subs = profile.subscriptions;
+        auto it = std::find_if(subs.begin(), subs.end(),
+                               [&](const Subscription& s) { return s.id == id; });
+        if (it == subs.end()) return;
+        name = it->name.empty() ? subscription::nameFromUrl(it->url) : it->name;
+        subs.erase(it);
+        auto& nodes = profile.nodes;
+        for (const Node& n : nodes) {
+            if (n.subId != id) continue;
+            if (n.enabled || n.id == profile.settings.defaultNodeId) affectsCore = true;
+            probes.erase(n.id);
+            speeds.erase(n.id);
+            downloadSpeeds.erase(n.id);
+            ++removed;
+        }
+        nodes.erase(std::remove_if(nodes.begin(), nodes.end(),
+                                   [&](const Node& n) { return n.subId == id; }),
+                    nodes.end());
+        store::ensureDefaultNode(profile);
+    }
+    markDirty(affectsCore);
+    log("已删除订阅「" + name + "」及其 " + std::to_string(removed) + " 个节点", LOG_OK);
+}
+
+void App::updateSubscriptions(const std::vector<std::string>& ids) {
+    if (subUpdating.exchange(true)) {
+        log("已有订阅正在更新，请稍候…", LOG_WARN);
+        return;
+    }
+    if (subWorker.joinable()) subWorker.join();
+    subWorker = std::thread([this, ids] {
+        std::vector<std::string> todo = ids;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (todo.empty())
+                for (const Subscription& sub : profile.subscriptions) todo.push_back(sub.id);
+            for (Subscription& sub : profile.subscriptions)
+                if (std::find(todo.begin(), todo.end(), sub.id) != todo.end()) sub.updating = true;
+        }
+        if (todo.empty()) log("还没有订阅 —— 先点「添加订阅」", LOG_WARN);
+
+        for (const std::string& sid : todo) {
+            if (quitRequested) break;
+            // ---- 1. 取订阅参数和代理信息 ----
+            Subscription sub;
+            bool found = false;
+            std::string proxyListen;
+            Auth proxyAuth;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                for (const Subscription& s : profile.subscriptions)
+                    if (s.id == sid) {
+                        sub = s;
+                        found = true;
+                    }
+                proxyListen = runningDefaultListen.empty() ? profile.settings.defaultProxyListen
+                                                           : runningDefaultListen;
+                proxyAuth = profile.settings.defaultProxyAuth;
+            }
+            if (!found) continue;
+            std::string label = sub.name.empty() ? subscription::nameFromUrl(sub.url) : sub.name;
+            const auto finish = [&](const std::string& error) {
+                std::lock_guard<std::mutex> lk(mu);
+                for (Subscription& s : profile.subscriptions)
+                    if (s.id == sid) {
+                        s.updating = false;
+                        s.lastError = error;
+                    }
+            };
+
+            int proxyPort = 0;
+            if (sub.viaProxy) {
+                if (proc.running()) proxyPort = kDefaultProxyPort;
+                else log("订阅「" + label + "」设为经代理更新，但内核没在运行，改为直连", LOG_WARN);
+            }
+            log("正在更新订阅「" + label + "」" + (proxyPort ? "（经 10808 代理）" : "") + " …",
+                LOG_DIM);
+
+            // ---- 2. 下载 + 解码 + 解析（不持锁） ----
+            const probe::FetchResult fr =
+                probe::fetchUrl(sub.url, proxyListen, proxyPort, proxyAuth, 20000);
+            if (!fr.ok) {
+                log("  × 订阅「" + label + "」下载失败：" + fr.error, LOG_ERR);
+                finish(fr.error);
+                continue;
+            }
+            std::string text, err;
+            if (!subscription::decodeBody(fr.body, text, err)) {
+                log("  × 订阅「" + label + "」：" + err, LOG_ERR);
+                finish(err);
+                continue;
+            }
+            links::ParseResult parsed = links::parseMany(text);
+            if (parsed.nodes.empty()) {
+                err = "没有解析出任何节点";
+                log("  × 订阅「" + label + "」：" + err + "，保留原有节点", LOG_ERR);
+                finish(err);
+                continue;
+            }
+
+            // 订阅内去重（保留首次出现的顺序）
+            std::vector<Node> incoming;
+            {
+                std::set<std::string> seen;
+                for (Node& n : parsed.nodes) {
+                    n.srcKey = links::fingerprint(n);
+                    if (seen.insert(n.srcKey).second) incoming.push_back(std::move(n));
+                }
+            }
+
+            // ---- 3. 为新节点预分配端口（bind 探测，不持锁） ----
+            std::set<std::string> oldKeys;
+            std::vector<int> taken{kDefaultProxyPort};
+            int cursor;
+            std::string listen;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                for (const Node& n : profile.nodes) {
+                    if (n.subId == sid) oldKeys.insert(n.srcKey);
+                    taken.push_back(n.localPort);
+                }
+                cursor = profile.settings.basePort;
+                listen = profile.settings.defaultListen;
+            }
+            std::map<std::string, int> plannedPort;
+            for (const Node& n : incoming) {
+                if (oldKeys.count(n.srcKey)) continue;
+                if (cursor == kDefaultProxyPort) ++cursor;
+                if (cursor > 65535) cursor = 10810;
+                const int port = core::freePort(cursor, taken, listen);
+                taken.push_back(port);
+                cursor = port + 1;
+                plannedPort[n.srcKey] = port;
+            }
+
+            // ---- 4. 合并：保留已有节点的本地端口/启用/备注，移除订阅里已没有的 ----
+            int added = 0, updated = 0, removed = 0;
+            bool affectsCore = false;
+            bool applied = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                Subscription* live = nullptr;
+                for (Subscription& s : profile.subscriptions)
+                    if (s.id == sid) live = &s;
+                if (live) {
+                    std::map<std::string, Node> old;
+                    std::set<int> used{kDefaultProxyPort};
+                    std::vector<Node> others;
+                    size_t insertAt = SIZE_MAX;  // 订阅节点原来所在的位置
+                    for (Node& n : profile.nodes) {
+                        if (n.subId == sid) {
+                            if (insertAt == SIZE_MAX) insertAt = others.size();
+                            old.emplace(n.srcKey, n);
+                        } else {
+                            used.insert(n.localPort);
+                            others.push_back(n);
+                        }
+                    }
+                    if (insertAt == SIZE_MAX) insertAt = others.size();
+
+                    std::vector<Node> fresh;
+                    for (Node& n : incoming) {
+                        auto it = old.find(n.srcKey);
+                        if (it != old.end()) {
+                            const Node& o = it->second;
+                            n.id = o.id;
+                            n.localPort = o.localPort;
+                            n.localListen = o.localListen;
+                            n.localAuth = o.localAuth;
+                            n.enabled = o.enabled;
+                            n.remark = o.remark;
+                            if (n.enabled || n.id == profile.settings.defaultNodeId)
+                                affectsCore = true;
+                            old.erase(it);
+                            ++updated;
+                        } else {
+                            n.id = util::randomId("n");
+                            auto pp = plannedPort.find(n.srcKey);
+                            int port = pp != plannedPort.end() ? pp->second : 0;
+                            // 预分配期间端口被别处占了：退回不做 bind 探测的顺延分配
+                            if (port <= 0 || used.count(port)) {
+                                port = cursor;
+                                while (used.count(port)) port = port % 65535 + 1;
+                                cursor = port + 1;
+                            }
+                            n.localPort = port;
+                            n.localListen = listen;
+                            n.enabled = false;  // 订阅节点往往很多，默认不开独立端口
+                            ++added;
+                        }
+                        used.insert(n.localPort);
+                        n.subId = sid;
+                        std::string reason;
+                        n.supported = outbound::check(n, reason);
+                        n.reason = n.supported ? "" : reason;
+                        fresh.push_back(std::move(n));
+                    }
+                    for (const auto& kv : old) {  // 订阅里已经没有的节点
+                        if (kv.second.enabled || kv.second.id == profile.settings.defaultNodeId)
+                            affectsCore = true;
+                        probes.erase(kv.second.id);
+                        speeds.erase(kv.second.id);
+                        downloadSpeeds.erase(kv.second.id);
+                        ++removed;
+                    }
+                    others.insert(others.begin() + (std::ptrdiff_t)insertAt,
+                                  std::make_move_iterator(fresh.begin()),
+                                  std::make_move_iterator(fresh.end()));
+                    profile.nodes = std::move(others);
+                    const std::string prevDefault = profile.settings.defaultNodeId;
+                    store::ensureDefaultNode(profile);
+                    if (profile.settings.defaultNodeId != prevDefault) affectsCore = true;
+
+                    live->updating = false;
+                    live->lastError.clear();
+                    live->updatedAt = (long long)time(nullptr);
+                    live->upload = live->download = live->total = live->expire = 0;
+                    if (!fr.userInfo.empty()) subscription::parseUserInfo(fr.userInfo, *live);
+                    if (live->name.empty()) {
+                        const std::string title = subscription::parseProfileTitle(fr.profileTitle);
+                        live->name = title.empty() ? subscription::nameFromUrl(live->url) : title;
+                    }
+                    label = live->name;
+                    applied = true;
+                }
+            }
+            if (!applied) continue;  // 更新途中订阅被删了
+            markDirty(affectsCore);
+
+            log("  √ 订阅「" + label + "」：共 " + std::to_string(incoming.size()) + " 个节点，新增 " +
+                    std::to_string(added) + "，更新 " + std::to_string(updated) + "，移除 " +
+                    std::to_string(removed),
+                LOG_OK);
+            if (!parsed.errors.empty())
+                log("    有 " + std::to_string(parsed.errors.size()) + " 行无法识别，已跳过",
+                    LOG_WARN);
+            if (added) log("    新节点默认未启用独立端口，可选中后右键「启用所选独立端口」", LOG_DIM);
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (Subscription& s : profile.subscriptions) s.updating = false;
+        }
+        subUpdating = false;
+    });
 }
 
 /* ---------------- 内核 ---------------- */

@@ -40,6 +40,7 @@ Node readNode(const js::Value& v) {
     n.srcKey = v.str("srcKey");
     n.name = v.str("name");
     n.remark = v.str("remark");
+    n.subId = v.str("subId");
     n.type = v.str("type");
     n.server = v.str("server");
     n.port = v.integer("port");
@@ -81,6 +82,7 @@ js::Value writeNode(const Node& n) {
     if (!n.srcKey.empty()) o.set("srcKey", n.srcKey);
     o.set("name", n.name);
     o.set("remark", n.remark);
+    if (!n.subId.empty()) o.set("subId", n.subId);
     o.set("type", n.type);
     o.set("server", n.server);
     o.set("port", n.port);
@@ -113,6 +115,34 @@ js::Value writeNode(const Node& n) {
     o.set("localListen", n.localListen);
     o.set("localAuth", writeAuth(n.localAuth));
     o.set("enabled", n.enabled);
+    return o;
+}
+
+Subscription readSub(const js::Value& v) {
+    Subscription s;
+    s.id = v.str("id");
+    s.name = v.str("name");
+    s.url = v.str("url");
+    s.viaProxy = v.boolean("viaProxy");
+    s.updatedAt = (long long)v.number("updatedAt");
+    s.upload = (long long)v.number("upload");
+    s.download = (long long)v.number("download");
+    s.total = (long long)v.number("total");
+    s.expire = (long long)v.number("expire");
+    return s;
+}
+
+js::Value writeSub(const Subscription& s) {
+    js::Value o = js::Value::object();
+    o.set("id", s.id);
+    o.set("name", s.name);
+    o.set("url", s.url);
+    o.set("viaProxy", s.viaProxy);
+    o.set("updatedAt", (double)s.updatedAt);
+    if (s.upload) o.set("upload", (double)s.upload);
+    if (s.download) o.set("download", (double)s.download);
+    if (s.total) o.set("total", (double)s.total);
+    if (s.expire) o.set("expire", (double)s.expire);
     return o;
 }
 
@@ -167,6 +197,17 @@ bool load(const std::wstring& path, Profile& p, std::string& notice) {
             if (n.id.empty()) n.id = util::randomId("n");
             if (n.srcKey.empty()) n.srcKey = links::fingerprint(n);
             p.nodes.push_back(std::move(n));
+        }
+    }
+
+    const js::Value* subs = root.find("subscriptions");
+    if (subs && subs->isArr()) {
+        for (const auto& sv : subs->arr()) {
+            if (!sv.isObj()) continue;
+            Subscription sub = readSub(sv);
+            if (sub.url.empty()) continue;
+            if (sub.id.empty()) sub.id = util::randomId("s");
+            p.subscriptions.push_back(std::move(sub));
         }
     }
 
@@ -236,6 +277,10 @@ bool save(const std::wstring& path, const Profile& p) {
     for (const Node& n : p.nodes) nodes.push(writeNode(n));
     root.set("nodes", nodes);
 
+    js::Value subs = js::Value::array();
+    for (const Subscription& sub : p.subscriptions) subs.push(writeSub(sub));
+    root.set("subscriptions", subs);
+
     return util::writeFileAtomic(path, root.dump(2) + "\n");
 }
 
@@ -256,6 +301,12 @@ void normalize(Profile& p) {
     if (p.settings.latencyMode != "tcp" && p.settings.latencyMode != "http")
         p.settings.latencyMode = "tcp";
     p.settings.theme = theme::normalizeId(p.settings.theme);
+
+    // 订阅被删了的节点归回本地
+    std::set<std::string> subIds;
+    for (const Subscription& sub : p.subscriptions) subIds.insert(sub.id);
+    for (Node& n : p.nodes)
+        if (!n.subId.empty() && !subIds.count(n.subId)) n.subId.clear();
 
     // 先占住所有合法端口（重复的留给后面重新分配）
     std::set<int> taken{kDefaultProxyPort};

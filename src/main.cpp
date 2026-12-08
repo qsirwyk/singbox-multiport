@@ -41,6 +41,7 @@ bool g_windowVisible = true;
 bool g_selftest = false;
 int g_selftestScript = 0;       // 1=多选+右键菜单 2=编辑弹窗 3=设置弹窗
 std::string g_selftestTheme;
+bool g_selftestSubs = false;  // 启动后更新全部订阅，等更新完再截图
 bool g_quit = false;
 UINT g_resizeW = 0, g_resizeH = 0;
 
@@ -410,6 +411,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
                 g_selftest = true;
                 g_selftestTheme = util::toUtf8(argv[++i]);
             }
+            if (wcscmp(argv[i], L"--selftest-subs") == 0) {
+                g_selftest = true;
+                g_selftestSubs = true;
+            }
             if (wcscmp(argv[i], L"--hidden") == 0) startHidden = true;
         }
         LocalFree(argv);
@@ -571,7 +576,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
                 printf("selftest: 内核在运行，跑一次出口探测 …\n");
                 g_app.probeAll();
             }
+            if (frames == 5 && g_selftestSubs) {
+                printf("selftest: 更新全部订阅 …\n");
+                g_app.updateSubscriptions({});
+            }
             const bool waiting = (g_app.probing.load() && frames < 1500) ||  // 最多等约 25 秒
+                                 (g_selftestSubs && g_app.subUpdating.load() && frames < 3000) ||
                                  !scriptDone;
             if (frames >= 5 && !waiting) {
                 if (probeStarted) {
@@ -593,6 +603,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
                                       : g_selftestScript == 2 ? "build\\ui-shot-edit.bmp"
                                       : g_selftestScript == 3 ? "build\\ui-shot-settings.bmp"
                                       : g_selftestScript == 4 ? "build\\ui-shot-view.bmp"
+                                      : g_selftestSubs ? "build\\ui-shot-subs.bmp"
                                       : !g_selftestTheme.empty()
                                           ? ("build\\ui-shot-" + g_selftestTheme + ".bmp")
                                           : "build\\ui-shot.bmp";

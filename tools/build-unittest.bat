@@ -16,7 +16,7 @@ if not exist build\obj mkdir build\obj
 set "CFLAGS=-std=c++17 -O1 -g0 -Isrc -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -Wall -Wextra -Wno-unused-parameter"
 
 set "OBJS="
-for %%f in (src\json.cpp src\util.cpp src\links.cpp src\outbound.cpp src\config.cpp src\theme.cpp src\store.cpp src\hotkey.cpp tools\unittest.cpp) do (
+for %%f in (src\json.cpp src\util.cpp src\links.cpp src\subscription.cpp src\outbound.cpp src\config.cpp src\theme.cpp src\store.cpp src\hotkey.cpp tools\unittest.cpp) do (
     set "OBJS=!OBJS! build\obj\ut_%%~nf.o"
     echo   [cc]  %%~nxf
     "%CLANG%" %CFLAGS% -c %%f -o "build\obj\ut_%%~nf.o"

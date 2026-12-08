@@ -66,7 +66,7 @@ if /i "%~1"=="--portable" (
     if not exist build\portable mkdir build\portable
     set "OUTPUT=build\portable\singbox-multiport-gui.exe"
 )
-for %%f in (third_party\qrcodegen\qrcodegen.cpp src\json.cpp src\util.cpp src\links.cpp src\outbound.cpp src\config.cpp src\theme.cpp src\store.cpp src\netinfo.cpp src\hotkey.cpp src\core.cpp src\system_proxy.cpp src\startup.cpp src\probe.cpp src\country_flags.cpp src\app.cpp src\tray.cpp src\ui.cpp src\main.cpp) do (
+for %%f in (third_party\qrcodegen\qrcodegen.cpp src\json.cpp src\util.cpp src\links.cpp src\subscription.cpp src\outbound.cpp src\config.cpp src\theme.cpp src\store.cpp src\netinfo.cpp src\hotkey.cpp src\core.cpp src\system_proxy.cpp src\startup.cpp src\probe.cpp src\country_flags.cpp src\app.cpp src\tray.cpp src\ui.cpp src\main.cpp) do (
     set "APP_OBJS=!APP_OBJS! build\obj\app_%%~nf.o"
     echo   [cc]    %%~nxf
     "%CLANG%" %CFLAGS% %INCLUDES% -c %%f -o "build\obj\app_%%~nf.o"
