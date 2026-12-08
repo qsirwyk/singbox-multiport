@@ -2281,6 +2281,34 @@ void drawRowMenu(const std::vector<Node*>& selected, Actions& act) {
     ImGui::PopStyleVar(2);
 }
 
+/** 节点名称比较：忽略大小写，连续数字按数值比较（「香港 2」排在「香港 10」前面） */
+bool nameLess(const std::string& x, const std::string& y) {
+    const std::string a = util::lower(x), b = util::lower(y);
+    size_t i = 0, j = 0;
+    const auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+    while (i < a.size() && j < b.size()) {
+        if (isDigit(a[i]) && isDigit(b[j])) {
+            size_t i2 = i, j2 = j;
+            while (i2 < a.size() && a[i2] == '0') ++i2;  // 去前导 0
+            while (j2 < b.size() && b[j2] == '0') ++j2;
+            size_t ie = i2, je = j2;
+            while (ie < a.size() && isDigit(a[ie])) ++ie;
+            while (je < b.size() && isDigit(b[je])) ++je;
+            if (ie - i2 != je - j2) return ie - i2 < je - j2;  // 位数少的数值小
+            const int c = a.compare(i2, ie - i2, b, j2, je - j2);
+            if (c != 0) return c < 0;
+            i = ie;
+            j = je;
+            continue;
+        }
+        if (a[i] != b[j]) return (unsigned char)a[i] < (unsigned char)b[j];
+        ++i;
+        ++j;
+    }
+    if (a.size() - i != b.size() - j) return a.size() - i < b.size() - j;
+    return x < y;  // 完全相同时保持稳定的确定顺序
+}
+
 void drawTable(float height, Actions& act) {
     std::lock_guard<std::mutex> lk(g_app.mu);
     Settings& s = g_app.profile.settings;
@@ -2419,7 +2447,17 @@ void drawTable(float height, Actions& act) {
                 }
                 if (column.SortDirection == ImGuiSortDirection_Descending) std::swap(a, b);
                 if (column.ColumnIndex == portColumn) return displayedPort(*a) < displayedPort(*b);
-                return util::lower(a->name) < util::lower(b->name);
+                return nameLess(a->name, b->name);
+            });
+        } else {
+            // 默认顺序：默认节点 → 已启用 → 未启用，同组内按名称（数字按数值比较）
+            const auto rank = [&](const Node* node) {
+                return node->id == s.defaultNodeId ? 0 : (node->enabled ? 1 : 2);
+            };
+            std::stable_sort(visible.begin(), visible.end(), [&](const Node* a, const Node* b) {
+                const int ra = rank(a), rb = rank(b);
+                if (ra != rb) return ra < rb;
+                return nameLess(a->name, b->name);
             });
         }
         if (specs) specs->SpecsDirty = false;
